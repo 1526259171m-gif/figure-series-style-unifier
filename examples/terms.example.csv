@@ -1,4 +1,5 @@
-term,alias,asset_key
-sample tube,test tube,sample_tube
-incubator,恒温培养箱,incubator
-plate reader,酶标仪,plate_reader
+term,canonical,alias,asset_key
+sample tube,sample tube,test tube,sample_tube
+incubator,incubator,恒温培养箱,incubator
+plate reader,plate reader,酶标仪,plate_reader
+

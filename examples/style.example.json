@@ -17,5 +17,6 @@
     "#0000FF": "#D62728",
     "#A0A0A0": "#9E9E9E"
   },
-  "placement": {"mode": "fit-bbox", "preserve_aspect": true}
+  "placement": {"mode": "fit-bbox", "preserve_aspect": true},
+  "series_target": "data"
 }

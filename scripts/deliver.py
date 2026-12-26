@@ -150,18 +150,24 @@ def cmd_verify(args):
     content = []
     for rec in changes.get("figures", []):
         meta = _svg_meta(os.path.join(figures_dir, rec["output"]))
+        expected = rec.get("text_hash_expected")
+        if expected is None:
+            expected = rec["text_hash_before"]
+        preserved = rec["text_hash_after"] == expected
         item = {
             "figure": rec["output"],
-            "text_preserved": rec["text_hash_before"] == rec["text_hash_after"],
+            "text_preserved": preserved,
             "elements_before": rec["stats_before"]["elements"],
             "elements_after": rec["stats_after"]["elements"],
             "paths_before": rec["stats_before"]["paths"],
             "paths_after": rec["stats_after"]["paths"],
             "mode": rec["mode"],
+            "label_updates": rec.get("label_updates", []),
             "substitutions": [s for s in rec["edits"].get("substitutions", [])],
         }
-        if not item["text_preserved"]:
-            issues.append(f"{rec['output']} 文本内容哈希不一致（除素材替换外不应发生）")
+        if not preserved:
+            issues.append(f"{rec['output']} 文本内容哈希不一致（除素材替换/术语归一外不应发生；"
+                          f"替换 {len(item['substitutions'])} 处、归一 {len(item['label_updates'])} 处）")
         content.append(item)
 
     # 2) 风格一致性核验
@@ -279,16 +285,23 @@ def cmd_result(args):
     changes = work.get("changes", {}).get("figures", [])
     figures = []
     for rec in changes:
+        expected = rec.get("text_hash_expected") or rec["text_hash_before"]
         png = os.path.join("previews", rec["output"][:-4] + ".png")
         figures.append({
             "input": rec["input"],
             "output_svg": os.path.join("figures", rec["output"]),
             "preview_png": png if os.path.exists(os.path.join(output, png)) else None,
-            "text_preserved": rec["text_hash_before"] == rec["text_hash_after"],
+            "text_preserved": rec["text_hash_after"] == expected,
             "mode": rec["mode"],
         })
     verification = load_json(os.path.join(output, "verification.json")) if os.path.exists(
         os.path.join(output, "verification.json")) else {}
+    assets_map_obj = load_json(os.path.join(output, "assets_map.json")) if os.path.exists(
+        os.path.join(output, "assets_map.json")) else {}
+    style_obj = load_json(os.path.join(output, "style.json")) if os.path.exists(
+        os.path.join(output, "style.json")) else {}
+    preview_status = load_json(os.path.join(output, "previews", "preview_status.json")) if os.path.exists(
+        os.path.join(output, "previews", "preview_status.json")) else {}
 
     result = {
         "case_id": case.get("case_id"),
@@ -304,18 +317,52 @@ def cmd_result(args):
     if not os.path.exists(os.path.join(output, "style.json")):
         result["exceptions"].append("style.json 未导出（先运行 unify.py export）")
 
-    # 合同字段
+    # 合同字段：bindings 优先，其次案例字段，再按字段名启发式绑定真实产物
+    term_updates = []
+    for rec in changes:
+        for u in rec.get("label_updates", []):
+            term_updates.append({"figure": rec["output"], **u})
+    term_norm_summary = {"count": sum(u.get("count", 0) for u in term_updates),
+                         "updates": term_updates}
+
+    def heuristic_bind(f):
+        low = f.lower()
+        if low in ("case_id", "caseid"):
+            return case.get("case_id")
+        if "status" in low:
+            return result.get("status")
+        if "figure" in low or "图" in low:
+            return result.get("figures")
+        if "term" in low or "label" in low or "normaliz" in low or "术语" in low or "标签" in low:
+            return term_norm_summary
+        if "asset" in low or "map" in low or "素材" in low:
+            return assets_map_obj
+        if "style" in low or "config" in low or "样式" in low:
+            return style_obj
+        if "verif" in low or "check" in low or "audit" in low or "核查" in low or "校验" in low:
+            return verification
+        if "preview" in low or "png" in low or "预览" in low:
+            return preview_status
+        if "exception" in low or "issue" in low or "异常" in low:
+            return result.get("exceptions")
+        if low in ("summary", "report", "报告"):
+            return {"status": result.get("status"), "exceptions": result.get("exceptions")}
+        return None
+
     for f in _find_required_contract(case) + extra_required:
         if f in result and result[f] is not None:
             continue
         b = bindings.get(f)
         if b is not None:
-            val = resolve_binding(b, work, case)
-            result[f] = val
+            result[f] = resolve_binding(b, work, case)
         elif f in case:
             result[f] = case[f]
         elif f in verification:
             result[f] = verification[f]
+        else:
+            hv = heuristic_bind(f)
+            if hv is not None:
+                result[f] = hv
     # bindings 中的自定义顶层字段
     for k, v in bindings.items():
         if k not in ("required", "artifacts", "template"):

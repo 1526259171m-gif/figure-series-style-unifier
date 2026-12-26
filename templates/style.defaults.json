@@ -41,6 +41,7 @@
   "remap": {},
   "font_map": {},
   "series_target": null,
+  "assign_series": false,
   "asset_map": null,
   "background": null,
   "placement": {

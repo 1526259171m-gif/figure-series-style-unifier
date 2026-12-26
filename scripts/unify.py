@@ -100,7 +100,7 @@ def sha256_text(s):
 KEY_NORM = re.compile(r"[^a-z0-9]+")
 
 CANONICAL_ALIASES = {
-    "palette": ["palette", "colors", "colours", "colorscheme", "色板", "配色"],
+    "palette": ["palette", "colors", "colours", "colorscheme", "series", "色板", "配色"],
     "typography": ["typography", "fonts", "font", "typeface", "字体"],
     "strokes": ["strokes", "strokewidths", "linewidths", "描边", "线宽"],
     "dashpatterns": ["dashpatterns", "dashes", "dash", "虚线"],
@@ -133,6 +133,7 @@ DEFAULT_STYLE = {
     "remap": {},
     "font_map": {},
     "series_target": None,
+    "assign_series": False,
     "asset_map": None,
     "background": None,
     "placement": {"mode": "fit-bbox", "preserve_aspect": True},
@@ -221,6 +222,7 @@ def normalize_style(raw, source_desc):
             style["asset_map"] = value
         elif cat == "seriestarget":
             style["series_target"] = value
+            style["assign_series"] = True
         elif cat == "background":
             style["background"] = norm_color(value)
         elif cat == "placement":
@@ -245,6 +247,8 @@ def normalize_style(raw, source_desc):
             style["background"] = norm_color(v)
         elif kn in ("fitmode",):
             style["placement"]["mode"] = v
+        elif kn in ("assignseries", "autopalette", "assigncolors"):
+            style["assign_series"] = bool(v)
         if kn in ("remap", "colorreplace", "replacements") and isinstance(v, list):
             for item in v:
                 if isinstance(item, dict):
@@ -286,10 +290,20 @@ def discover_inputs(input_dir):
 
 
 def load_assets_map(path):
-    """解析素材映射：{占位键: 素材SVG路径}；兼容 {mappings|objects|assets: {...}} 与列表。"""
+    """解析素材映射：{占位键: 素材SVG路径}；兼容 {mappings|objects|assets: {...}} 与列表。
+    返回 (mappings, placements)，placements 为 {图稿名: {键: 显式transform}}（可选）。
+    placements 可位于顶层（与 mappings 并列）或某个键的值对象内。"""
     raw = load_json(path)
-    mappings = {}
+    mappings, placements = {}, {}
     if isinstance(raw, dict):
+        # 顶层 placements：{"mappings": {...}, "placements": {"fig.svg": {key: transform}}}
+        for pkey in ("placements", "placement"):
+            pl = raw.get(pkey)
+            if isinstance(pl, dict):
+                for fig, spec in pl.items():
+                    if isinstance(spec, dict):
+                        for k, tr in spec.items():
+                            placements.setdefault(str(fig), {})[str(k)] = str(tr)
         for wrap in ("mappings", "objects", "assets", "asset_map", "mapping"):
             if isinstance(raw.get(wrap), dict):
                 raw = raw[wrap]
@@ -302,6 +316,10 @@ def load_assets_map(path):
                     f = v.get("file") or v.get("path") or v.get("svg") or v.get("src")
                     if f:
                         mappings[str(k)] = f
+                    pl = v.get("placements") or v.get("placement")
+                    if isinstance(pl, dict):
+                        for fig, tr in pl.items():
+                            placements.setdefault(str(fig), {})[str(k)] = str(tr)
     elif isinstance(raw, list):
         for item in raw:
             if isinstance(item, dict):
@@ -309,12 +327,14 @@ def load_assets_map(path):
                 f = item.get("file") or item.get("path") or item.get("svg") or item.get("src")
                 if k and f:
                     mappings[str(k)] = f
-    return mappings
+    return mappings, placements
 
 
 def load_terms(path):
-    """解析术语表，返回 {别名(小写): 素材键}。仅用于占位符匹配，绝不改写标签文本。"""
-    aliases = {}
+    """解析术语表，返回 (aliases, labels)：
+    aliases: {别名(小写): 素材键}，用于占位符匹配；
+    labels:  {别名(小写): 规范标签}，仅在启用标签归一（--normalize-labels）时按整条文本精确匹配替换。"""
+    aliases, labels = {}, {}
     with open(path, "r", encoding="utf-8-sig", newline="") as f:
         sample = f.read(4096)
         f.seek(0)
@@ -325,18 +345,22 @@ def load_terms(path):
         reader = csv.DictReader(f, dialect=dialect)
         key_cols = ["asset_key", "asset", "key", "id", "object", "name", "term", "素材", "对象"]
         alias_cols = ["alias", "aliases", "synonym", "label", "term", "name", "en", "zh", "标签", "别名", "名称"]
+        canon_cols = ["canonical", "canonical_label", "规范", "term", "label", "name", "en"]
         for row in reader:
             if not row:
                 continue
             key = next((str(row[c]).strip() for c in key_cols if c in row and str(row.get(c, "")).strip()), None)
             if not key:
                 continue
+            canon = next((str(row[c]).strip() for c in canon_cols if c in row and str(row.get(c, "")).strip()), None) or key.strip()
             aliases[key.strip().lower()] = key.strip()
+            labels[key.strip().lower()] = canon
             for c in alias_cols:
                 v = str(row.get(c, "")).strip()
                 if v:
                     aliases[v.lower()] = key.strip()
-    return aliases
+                    labels[v.lower()] = canon
+    return aliases, labels
 
 
 # ------------------------------------------------------------------ SVG 结构分析
@@ -420,8 +444,14 @@ def collect_colors(root):
 def build_plan(input_dir, style_path, assets_path, terms_path, figure_filter):
     style_raw = load_json(style_path) if style_path else {}
     style, style_warnings = normalize_style(style_raw, style_path or "defaults")
-    assets_map = load_assets_map(assets_path) if assets_path else {}
-    term_aliases = load_terms(terms_path) if terms_path else {}
+    assets_map, asset_placements = load_assets_map(assets_path) if assets_path else ({}, {})
+    term_aliases, term_labels = load_terms(terms_path) if terms_path else ({}, {})
+    # style.json 内嵌的素材映射与文件映射合并（文件优先）
+    inline = style.get("asset_map")
+    if isinstance(inline, dict):
+        for k, v in inline.items():
+            if isinstance(v, str) and k not in assets_map:
+                assets_map[str(k)] = v
     figs = discover_inputs(input_dir)["figures"]
     base_dir = os.path.dirname(os.path.abspath(style_path)) if style_path else input_dir
     # 素材映射引用的 SVG 是源素材，不是待统一的图稿，从清单排除
@@ -438,7 +468,9 @@ def build_plan(input_dir, style_path, assets_path, terms_path, figure_filter):
         "style": style,
         "style_source": style_path,
         "assets_map": assets_map,
+        "asset_placements": asset_placements,
         "term_aliases": term_aliases,
+        "term_labels": term_labels,
         "figures": [],
         "warnings": list(style_warnings),
     }
@@ -521,6 +553,7 @@ def _position_hint(el):
                 hint[a] = el.get(a)
     tr = el.get("transform")
     if tr:
+        hint["transform"] = tr  # 完整保留原始变换（含 rotate/skew）
         m = re.search(r"translate\(([-\d.eE+]+)[,\s]+([-\d.eE+]+)\)", tr)
         if m:
             hint.setdefault("tx", float(m.group(1)))
@@ -562,12 +595,119 @@ def _role_of(el):
     return _role_of_attrs(attr_keys(el))
 
 
+# ---------- 系列配色分配（仅当 style 显式声明 series_target / assign_series） ----------
+
+def _series_predicate(style):
+    """返回 (激活标志, 元素→True/False 判定函数)。"""
+    target = style.get("series_target")
+    assign = style.get("assign_series")
+    if not assign and target is None:
+        return False, None
+    if target is None:
+        target = "data"
+    if isinstance(target, str):
+        role = target.lower()
+        return True, (lambda el: _role_of(el) == role)
+    if isinstance(target, dict):
+        roles = target.get("roles") or target.get("role")
+        class_kw = target.get("class_contains") or target.get("class")
+        if isinstance(roles, str):
+            roles = [roles]
+        roles = {str(r).lower() for r in roles} if roles else set()
+
+        def pred(el):
+            if roles and _role_of(el) in roles:
+                return True
+            if class_kw:
+                hay = " ".join(attr_keys(el)).lower()
+                if str(class_kw).lower() in hay:
+                    return True
+            return False
+
+        return True, pred
+    return False, None
+
+
+def _plan_series_assignment(root, style):
+    """按文档序给命中的几何元素分配系列色，返回 {(标签名小写, 该标签内序号): 颜色}。
+    序号对「该标签名的全部元素」计数（含未命中者），保证与手术式正则游标对齐。"""
+    active, pred = _series_predicate(style)
+    if not active:
+        return {}
+    palette = [norm_color(c) for c in style.get("palette", {}).get("series", [])]
+    if not palette:
+        return {}
+    geo = ("path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "g")
+    assignments, per_tag, series_i = {}, {}, 0
+    for el in root.iter():
+        tag = qname(el.tag)
+        if tag not in geo:
+            continue
+        idx = per_tag.get(tag, 0)
+        per_tag[tag] = idx + 1
+        if pred(el):
+            assignments[(tag.lower(), idx)] = palette[series_i % len(palette)]
+            series_i += 1
+    return assignments
+
+
+def _placement_transform(hint, vb_w, vb_h, style, explicit=None):
+    """素材组的放置变换。优先级：显式覆盖 > 占位框适配 > 原变换逐字保留 > translate/scale。"""
+    if explicit:
+        return str(explicit)
+    tr = hint.get("transform")
+    fit = style["placement"].get("mode") != "natural-size"
+    if fit and not tr and hint.get("width") is not None and hint.get("height") is not None and vb_w and vb_h:
+        sw, sh = hint["width"] / vb_w, hint["height"] / vb_h
+        if style["placement"].get("preserve_aspect", True):
+            s = min(sw, sh)
+            ox = (hint["width"] - vb_w * s) / 2
+            oy = (hint["height"] - vb_h * s) / 2
+            return f"translate({hint.get('x', 0) + ox},{hint.get('y', 0) + oy}) scale({s})"
+        return f"translate({hint.get('x', 0)},{hint.get('y', 0)}) scale({sw},{sh})"
+    if tr:
+        return tr
+    if vb_w and vb_h and hint.get("cx") is not None and hint.get("cy") is not None:
+        return f"translate({hint['cx'] - vb_w / 2},{hint['cy'] - vb_h / 2})"
+    tx, ty, s = hint.get("tx", 0.0), hint.get("ty", 0.0), hint.get("scale", 1.0)
+    return f"translate({tx},{ty}) scale({s})"
+
+
+def _apply_label_normalization_surgical(text, labels):
+    """按术语表对整条文本标签做精确匹配归一（不触碰其它内容）。返回 (text, updates)。"""
+    updates = []
+    if not labels:
+        return text, updates
+    for alias, canon in sorted(labels.items(), key=lambda x: -len(x[0])):
+        if alias == canon.lower():
+            continue
+        pattern = re.compile(
+            r"(<(?:" + "text|tspan" + r")\b[^>]*>)(\s*)" + re.escape(alias) + r"(\s*)(</(?:" + "text|tspan" + r")>)",
+            flags=re.IGNORECASE)
+        count = [0]
+
+        def repl(m):
+            count[0] += 1
+            return m.group(1) + m.group(2) + canon + m.group(3) + m.group(4)
+
+        text = pattern.sub(repl, text)
+        if count[0]:
+            updates.append({"alias": alias, "canonical": canon, "count": count[0]})
+    return text, updates
+
+
 # ---------- 外科手术式变换（无素材替换时：仅正则改属性，字节级保留其余） ----------
 
-def surgical_transform(path_src, style):
+def surgical_transform(path_src, style, labels=None):
     with open(path_src, "r", encoding="utf-8") as f:
         text = f.read()
-    stats = {"edits": 0, "replaced_colors": {}, "font_ops": [], "width_ops": [], "dash_ops": []}
+    stats = {"edits": 0, "replaced_colors": {}, "font_ops": [], "width_ops": [],
+             "dash_ops": [], "series_assignments": [], "label_updates": []}
+
+    if labels:
+        text, label_updates = _apply_label_normalization_surgical(text, labels)
+        stats["label_updates"] = label_updates
+        stats["edits"] += len(label_updates)
 
     def rep_color_str(v):
         c = norm_color(v)
@@ -620,6 +760,7 @@ def surgical_transform(path_src, style):
 
     # 角色继承：用 ET 解析一次，按文档序为每个元素算出角色（自身角色优先，否则继承最近祖先）
     role_index = None
+    series_assign = {}
     try:
         _, _root = iter_svg_elements(path_src)
 
@@ -635,6 +776,7 @@ def surgical_transform(path_src, style):
 
         role_index = {}
         _collect_roles(_root, None, False)
+        series_assign = _plan_series_assignment(_root, style)
     except ET.ParseError:
         role_index = None  # 原图无法解析时不应用角色规则（apply 后验证会暴露）
 
@@ -644,11 +786,13 @@ def surgical_transform(path_src, style):
         tagname = m.group(1).lower()
         tag = m.group(0)
         role, in_defs = None, False
+        idx = None
         if role_index is not None:
             seq = role_index.get(tagname, [])
             i = counters.get(tagname, 0)
             if i < len(seq):
                 role, in_defs = seq[i]
+            idx = i
             counters[tagname] = i + 1
 
         def set_attr(tag, name, value):
@@ -661,6 +805,18 @@ def surgical_transform(path_src, style):
 
         is_text = tagname in ("text", "tspan", "textpath")
         is_geo = tagname in ("path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "g")
+        # 系列配色分配：只替换已有的非 none、非 url() 引用颜色
+        assign = series_assign.get((tagname, idx)) if idx is not None else None
+        if assign is not None and not in_defs and is_geo:
+            for attr in ("fill", "stroke"):
+                m2 = re.search(attr + r"\s*=\s*([\"\'])([^\"\']*?)\1", tag, flags=re.IGNORECASE)
+                if m2:
+                    v = m2.group(2).strip()
+                    if v.lower() not in ("none", "") and not v.lower().startswith("url("):
+                        tag = set_attr(tag, attr, assign)
+                        stats["series_assignments"].append(attr)
+                        stats["edits"] += 1
+                        break
         if not in_defs:  # defs 模板（marker/渐变/复用路径）不做角色型编辑，颜色 remap 仍全局生效
             if is_text:
                 size = style["typography"]["sizes"].get(role) if role else style["typography"]["sizes"].get("default")
@@ -688,9 +844,14 @@ def surgical_transform(path_src, style):
 
 # ---------- DOM 重建（有素材替换时） ----------
 
-def rebuild_transform(path_src, path_out, style, assets_map, base_dir, term_aliases):
+def rebuild_transform(path_src, path_out, style, assets_map, base_dir, term_aliases,
+                      term_labels=None, asset_placements=None, fig_file=None):
     tree, root = iter_svg_elements(path_src)
-    edits = {"edits": 0, "replaced_colors": {}, "substitutions": [], "font_ops": [], "width_ops": [], "dash_ops": []}
+    edits = {"edits": 0, "replaced_colors": {}, "substitutions": [], "font_ops": [],
+             "width_ops": [], "dash_ops": [], "series_assignments": [], "label_updates": []}
+    active_series, series_pred = _series_predicate(style)
+    palette = [norm_color(c) for c in style.get("palette", {}).get("series", [])] if active_series else []
+    series_i = [0]
 
     def rep_color_value(v):
         c = norm_color(v)
@@ -742,11 +903,31 @@ def rebuild_transform(path_src, path_out, style, assets_map, base_dir, term_alia
                 parts.append(part)
             el.set("style", ";".join(parts))
         if not in_defs:  # defs 模板不做角色型编辑
+            # 系列配色分配（只替换已有的非 none、非 url() 引用颜色）
+            if active_series and palette and is_geo and series_pred(el):
+                for a in ("fill", "stroke"):
+                    v = el.get(a)
+                    if v and v.strip().lower() not in ("none", "") and not v.strip().lower().startswith("url("):
+                        el.set(a, palette[series_i[0] % len(palette)])
+                        series_i[0] += 1
+                        edits["series_assignments"].append(a)
+                        edits["edits"] += 1
+                        break
             if is_text:
                 size = style["typography"]["sizes"].get(role) if role else style["typography"]["sizes"].get("default")
                 if size is not None:
                     el.set("font-size", f"{size}px")
                     edits["edits"] += 1
+                # 标签术语归一：仅整条文本精确匹配（无子元素时）
+                if term_labels and len(list(el)) == 0 and el.text:
+                    t = el.text.strip()
+                    canon = term_labels.get(t.lower())
+                    if canon and canon.lower() != t.lower():
+                        lead = el.text[:len(el.text) - len(el.text.lstrip())]
+                        trail = el.text[len(el.text.rstrip()):]
+                        el.text = lead + canon + trail
+                        edits["label_updates"].append({"alias": t.lower(), "canonical": canon, "count": 1})
+                        edits["edits"] += 1
             if is_geo and role:
                 width = style["strokes"].get(role)
                 dash = style["dash_patterns"].get(role)
@@ -765,24 +946,40 @@ def rebuild_transform(path_src, path_out, style, assets_map, base_dir, term_alia
 
     key_alias = {str(k).strip().lower(): str(k) for k in assets_map}
     key_alias.update({a.lower(): k for a, k in term_aliases.items() if k in assets_map})
-    substituted = set()
+    # 放置覆盖的图稿键匹配：支持完整相对路径、仅文件名、以及正斜杠/反斜杠变体
+    placements = {}
+    if asset_placements and fig_file:
+        cands = []
+        for base in (fig_file, os.path.basename(str(fig_file))):
+            cands += [str(base), str(base).replace("\\", "/")]
+        for c in cands:
+            if c in asset_placements:
+                placements = asset_placements[c]
+                break
+            for k, v in asset_placements.items():
+                if k.replace("\\", "/") == c:
+                    placements = v
+                    break
+    replaced_ids = set()
     for el in list(root.iter()):
-        if id(el) in substituted:
+        if id(el) in replaced_ids:
             continue
         hit_key = _match_key(el, key_alias)
-        if not hit_key or hit_key in substituted:
+        if not hit_key:
             continue
         asset_file = assets_map[hit_key]
         asset_path = asset_file if os.path.isabs(asset_file) else os.path.join(base_dir, asset_file)
         ref = element_ref(el)
         if not os.path.exists(asset_path):
             edits["substitutions"].append({"key": hit_key, "ref": ref, "status": "asset_missing"})
+            replaced_ids.add(id(el))
             continue
         try:
             asset_tree = ET.parse(asset_path)
             asset_root = asset_tree.getroot()
         except ET.ParseError as e:
             edits["substitutions"].append({"key": hit_key, "ref": ref, "status": f"parse_error:{e}"})
+            replaced_ids.add(id(el))
             continue
         asset_group = ET.Element("g")
         asset_group.set("data-asset-key", hit_key)
@@ -797,19 +994,7 @@ def rebuild_transform(path_src, path_out, style, assets_map, base_dir, term_alia
                 vb_w, vb_h = float(vb.split()[2]), float(vb.split()[3])
             except (ValueError, IndexError):
                 vb_w = vb_h = None
-        tx, ty, s = hint.get("tx", 0.0), hint.get("ty", 0.0), hint.get("scale", 1.0)
-        fit = style["placement"].get("mode") != "natural-size"
-        if fit and hint.get("width") and hint.get("height") and vb_w and vb_h:
-            sw, sh = hint["width"] / vb_w, hint["height"] / vb_h
-            if style["placement"].get("preserve_aspect", True):
-                s = min(sw, sh)
-            else:
-                s = (sw, sh)
-            tx, ty = hint.get("x", 0.0), hint.get("y", 0.0)
-        if isinstance(s, (float, int)):
-            transform = f"translate({tx},{ty}) scale({s})"
-        else:
-            transform = f"translate({tx},{ty}) scale({s[0]},{s[1]})"
+        transform = _placement_transform(hint, vb_w, vb_h, style, placements.get(hit_key))
         asset_group.set("transform", transform)
         parent = root
         for anc in list(root.iter()):
@@ -819,8 +1004,7 @@ def rebuild_transform(path_src, path_out, style, assets_map, base_dir, term_alia
         idx = list(parent).index(el)
         parent.remove(el)
         parent.insert(idx, asset_group)
-        substituted.add(hit_key)
-        substituted.add(id(asset_group))
+        replaced_ids.add(id(el))
         edits["substitutions"].append({
             "key": hit_key, "ref": ref, "status": "ok",
             "transform": transform, "asset_file": asset_file,
@@ -849,8 +1033,6 @@ def _recolor_tree(el, rep_color_value, style):
                 part = f"{k.strip()}:{v}"
             parts.append(part)
         el.set("style", ";".join(parts))
-    if style["typography"]["font_family"]:
-        el.set("font-family", style["typography"]["font_family"])
     for child in list(el):
         _recolor_tree(child, rep_color_value, style)
 
@@ -945,32 +1127,68 @@ def cmd_apply(args):
     overrides = load_json(args.overrides) if args.overrides and os.path.exists(args.overrides) else {}
     os.makedirs(args.figures_out, exist_ok=True)
     changes = {"schema_version": "unify-changes/1", "figures": []}
+    # 标签归一策略：on 强制 / off 关闭 / auto=有术语表且无素材映射时开启
+    labels_mode = args.normalize_labels or "auto"
+    term_labels = plan.get("term_labels") or {}
+    if labels_mode == "auto":
+        labels_on = bool(term_labels) and not plan.get("assets_map")
+    else:
+        labels_on = (labels_mode == "on") and bool(term_labels)
+    # 图稿输出保留输入目录的相对结构（公共父目录以下）
+    abs_list = [os.path.abspath(f["abs"]) for f in plan["figures"]] or [os.path.abspath(plan["input_dir"])]
+    common = os.path.commonpath(abs_list)
+    if os.path.isfile(common):
+        common = os.path.dirname(common)  # 单图稿时 commonpath 返回文件本身
     for fig in plan["figures"]:
         src = fig["abs"]
-        out_name = os.path.basename(fig["file"])
-        out_path = os.path.join(args.figures_out, out_name)
+        rel_out = os.path.relpath(os.path.abspath(src), common).replace("\\", "/")
+        out_path = os.path.join(args.figures_out, rel_out)
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
         ov = overrides.get(fig["file"], {})
         needs_rebuild = fig["needs_rebuild"] or bool(ov.get("force_rebuild"))
         if needs_rebuild:
             edits = rebuild_transform(src, out_path, plan["style"], plan["assets_map"],
-                                      os.path.dirname(os.path.abspath(src)), plan["term_aliases"])
+                                      os.path.dirname(os.path.abspath(src)), plan["term_aliases"],
+                                      term_labels=term_labels if labels_on else None,
+                                      asset_placements=plan.get("asset_placements"),
+                                      fig_file=fig["file"])
             mode = "rebuild"
         else:
-            text, edits = surgical_transform(src, plan["style"])
+            text, edits = surgical_transform(src, plan["style"], term_labels if labels_on else None)
             with open(out_path, "w", encoding="utf-8") as f:
                 f.write(text)
             mode = "surgical"
+            # 手术模式产出若解析失败，自动回退到 DOM 重建（无素材替换）
+            try:
+                ET.parse(out_path)
+            except ET.ParseError as e:
+                edits = rebuild_transform(src, out_path, plan["style"], {}, os.path.dirname(src),
+                                          {}, term_labels=term_labels if labels_on else None)
+                edits.setdefault("fallback_reason", str(e))
+                mode = "rebuild-fallback"
         _, out_root = iter_svg_elements(out_path)
         text_hash_after, _ = text_content_hash(out_root)
+        # 期望文本哈希：手术模式=输入文本按标签归一后的哈希；重建模式=输入哈希
+        # （占位符内 <title>/<desc> 随替换移除属预期差异，verification 会显式报告）
+        text_hash_expected = fig["text_hash_before"]
+        if mode == "surgical":
+            _, src_root = iter_svg_elements(src)
+            src_texts = _texts_of(src_root)[0]
+            expected_texts = src_texts
+            if labels_on and term_labels:
+                expected_texts = [term_labels.get(t.strip().lower(), t) for t in src_texts]
+            text_hash_expected = sha256_text("\n".join(expected_texts))
         rec = {
             "input": fig["file"],
-            "output": out_name,
+            "output": rel_out,
             "mode": mode,
             "stats_before": fig["stats_before"],
             "stats_after": count_stats(out_root),
             "text_hash_before": fig["text_hash_before"],
+            "text_hash_expected": text_hash_expected,
             "text_hash_after": text_hash_after,
-            "text_preserved": fig["text_hash_before"] == text_hash_after,
+            "text_preserved": text_hash_after == text_hash_expected,
+            "label_updates": edits.get("label_updates", []),
             "edits": edits,
         }
         changes["figures"].append(rec)
@@ -978,6 +1196,16 @@ def cmd_apply(args):
     print(json.dumps({"status": "applied", "figures": len(changes["figures"]),
                       "changes": os.path.join(args.work, "changes.json")},
                      ensure_ascii=False, indent=2))
+
+
+def _texts_of(root):
+    texts = []
+    for el in root.iter():
+        if qname(el.tag) in ("text", "tspan", "textPath", "title", "desc"):
+            t = (el.text or "").strip()
+            if t:
+                texts.append(t)
+    return texts, len(texts)
 
 
 def cmd_preview(args):
@@ -989,21 +1217,22 @@ def cmd_preview(args):
         plan = load_json(plan_path)
         background = plan["style"].get("palette", {}).get("background")
     results = []
-    for name in sorted(os.listdir(args.figures)):
-        if not name.lower().endswith(".svg"):
-            continue
-        src = os.path.join(args.figures, name)
-        dst = os.path.join(args.previews_out, name[:-4] + ".png")
-        if converters:
-            try:
-                ok = render_png(src, dst, converters[0], background)
-            except Exception as e:
-                ok = False
-                results.append({"figure": name, "converter": converters[0], "ok": False, "error": str(e)})
+    for root, _dirs, files in os.walk(args.figures):
+        for name in sorted(files):
+            if not name.lower().endswith(".svg"):
                 continue
-            results.append({"figure": name, "converter": converters[0], "ok": bool(ok)})
-        else:
-            results.append({"figure": name, "converter": None, "ok": False})
+            rel = os.path.relpath(os.path.join(root, name), args.figures)
+            src = os.path.join(args.figures, rel)
+            dst = os.path.join(args.previews_out, rel[:-4] + ".png")
+            os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+            if converters:
+                try:
+                    ok = render_png(src, dst, converters[0], background)
+                    results.append({"figure": rel.replace("\\", "/"), "converter": converters[0], "ok": bool(ok)})
+                except Exception as e:
+                    results.append({"figure": rel.replace("\\", "/"), "converter": converters[0], "ok": False, "error": str(e)})
+            else:
+                results.append({"figure": rel.replace("\\", "/"), "converter": None, "ok": False})
     status = {
         "converters_detected": converters,
         "previews": results,
@@ -1061,6 +1290,9 @@ def main():
     p.add_argument("--work", required=True)
     p.add_argument("--figures-out", required=True)
     p.add_argument("--overrides", default=None)
+    p.add_argument("--normalize-labels", default="auto",
+                   choices=["auto", "on", "off"],
+                   help="术语表标签归一：auto=有术语表且无素材映射时开启")
 
     p = sub.add_parser("preview", help="渲染 PNG 预览")
     p.add_argument("--figures", required=True)
@@ -1071,6 +1303,10 @@ def main():
     p.add_argument("--work", required=True)
     p.add_argument("--output", required=True)
 
+    p = sub.add_parser("report", help="人类可读的工作进度摘要")
+    p.add_argument("--work", required=True)
+    p.add_argument("--output", default=None)
+
     args = ap.parse_args()
     if args.cmd == "plan":
         cmd_plan(args)
@@ -1080,6 +1316,45 @@ def main():
         cmd_preview(args)
     elif args.cmd == "export":
         cmd_export(args)
+    elif args.cmd == "report":
+        cmd_report(args)
+
+
+def cmd_report(args):
+    plan_path = os.path.join(args.work, "plan.json")
+    changes_path = os.path.join(args.work, "changes.json")
+    lines = []
+    if os.path.exists(plan_path):
+        plan = load_json(plan_path)
+        lines.append(f"[plan] 图稿 {len(plan['figures'])} 张；remap {len(plan['style'].get('remap', {}))} 条；"
+                     f"素材 {len(plan['assets_map'])} 个；术语别名 {len(plan.get('term_aliases', {}))} 条")
+        for w_ in plan.get("warnings", []):
+            lines.append(f"[warn] {w_}")
+        for fig in plan["figures"]:
+            ph = [p for p in fig["placeholders"] if not p.get("unmatched")]
+            un = [p for p in fig["placeholders"] if p.get("unmatched")]
+            lines.append(f"[plan] {fig['file']}: remap命中 {len(fig['remap_hits'])}，"
+                         f"占位符匹配 {len(ph)}（{', '.join(p['key'] for p in ph)}），"
+                         + (f"未匹配素材 {', '.join(p['key'] for p in un)}" if un else ""))
+        if plan["style"].get("assign_series"):
+            lines.append(f"[plan] 系列配色分配已启用（target={plan['style'].get('series_target')}）")
+        if plan.get("term_labels") and plan["style"].get("assign_series") is None:
+            lines.append(f"[plan] 术语表可做标签归一（{len(plan['term_labels'])} 条）")
+    if os.path.exists(changes_path):
+        ch = load_json(changes_path)
+        for f in ch["figures"]:
+            subs = len(f["edits"].get("substitutions", []))
+            labels = len(f["edits"].get("label_updates", []))
+            series = len(f["edits"].get("series_assignments", []))
+            lines.append(f"[done] {f['input']} -> {f['output']} [{f['mode']}] 文本保留={f['text_preserved']}"
+                         f"（元素 {f['stats_before']['elements']}->{f['stats_after']['elements']}，"
+                         f"替换 {subs}，标签归一 {labels}，系列配色 {series}）")
+    if os.path.exists(os.path.join(args.output or "", "verification.json")):
+        v = load_json(os.path.join(args.output, "verification.json"))
+        for i in v.get("issues", []):
+            lines.append(f"[issue] {i}")
+        lines.append(f"[verify] {v.get('status')}")
+    print("\n".join(lines))
 
 
 if __name__ == "__main__":
