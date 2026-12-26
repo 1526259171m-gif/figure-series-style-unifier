@@ -1,0 +1,50 @@
+{
+  "schema_version": "unified-style/1",
+  "palette": {
+    "series": ["#1F77B4", "#D62728", "#2CA02C", "#FF7F0E", "#9467BD", "#8C564B"],
+    "reference": "#9E9E9E",
+    "annotation": "#616161",
+    "background": "none"
+  },
+  "typography": {
+    "font_family": null,
+    "sizes": {
+      "title": null,
+      "label": null,
+      "tick": null,
+      "annotation": null,
+      "default": null
+    }
+  },
+  "strokes": {
+    "frame": null,
+    "axis": null,
+    "data": null,
+    "reference": null,
+    "annotation": null
+  },
+  "dash_patterns": {
+    "reference": null,
+    "fit": null,
+    "bounds": null
+  },
+  "markers": {
+    "shape": null,
+    "size": null,
+    "outline": null
+  },
+  "icon_style": {
+    "outline_width": null,
+    "fill_opacity": null,
+    "corner_radius": null
+  },
+  "remap": {},
+  "font_map": {},
+  "series_target": null,
+  "asset_map": null,
+  "background": null,
+  "placement": {
+    "mode": "fit-bbox",
+    "preserve_aspect": true
+  }
+}

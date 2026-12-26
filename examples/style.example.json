@@ -1,0 +1,21 @@
+{
+  "schema_version": "unified-style/1",
+  "palette": {
+    "series": ["#1F77B4", "#D62728", "#2CA02C", "#FF7F0E"],
+    "reference": "#9E9E9E",
+    "annotation": "#616161",
+    "background": "#FFFFFF"
+  },
+  "typography": {
+    "font_family": "Arial",
+    "sizes": {"title": 14, "label": 11, "tick": 9, "annotation": 9}
+  },
+  "strokes": {"frame": 1.2, "axis": 1.0, "data": 1.8, "reference": 0.8, "annotation": 0.8},
+  "dash_patterns": {"reference": "4,3", "fit": "6,3", "bounds": "2,2"},
+  "remap": {
+    "#FF0000": "#1F77B4",
+    "#0000FF": "#D62728",
+    "#A0A0A0": "#9E9E9E"
+  },
+  "placement": {"mode": "fit-bbox", "preserve_aspect": true}
+}
